@@ -663,6 +663,7 @@ function CheckoutForm({ plan, onClose, onSuccess }) {
   const cityRef      = useRef(null);
   const stateRef     = useRef(null);
   const zipRef       = useRef(null);
+  const honeypotRef  = useRef(null); // hidden anti-bot field, real customers never see it
 
   useEffect(() => {
     document.body.style.overflow = 'hidden';
@@ -721,6 +722,7 @@ function CheckoutForm({ plan, onClose, onSuccess }) {
                 city:      cityRef.current?.value.trim() || '',
                 state:     stateRef.current?.value.trim() || '',
                 zip:       zipRef.current?.value.trim() || '',
+                website:   honeypotRef.current?.value || '',
               }),
             });
             const data = await res.json();
@@ -761,6 +763,12 @@ function CheckoutForm({ plan, onClose, onSuccess }) {
     const email     = emailRef.current?.value.trim();
     if (!firstName || !lastName || !email) {
       setError('Please fill in your name and email.');
+      return;
+    }
+    const address1 = address1Ref.current?.value.trim();
+    const zip      = zipRef.current?.value.trim();
+    if (!address1 || !/^\d{5}(-\d{4})?$/.test(zip || '')) {
+      setError('Please enter your billing address and a valid 5 digit ZIP code.');
       return;
     }
     if (!ready || !window.CollectJS) {
@@ -822,12 +830,16 @@ function CheckoutForm({ plan, onClose, onSuccess }) {
             <input ref={phoneRef} className="co-input" type="tel" placeholder="Phone" defaultValue="" autoComplete="tel" />
           </div>
           <div className="co-field" style={{marginBottom:'0.7rem'}}>
-            <input ref={address1Ref} className="co-input" placeholder="Billing address" defaultValue="" autoComplete="address-line1" />
+            <input ref={address1Ref} className="co-input" placeholder="Billing address" defaultValue="" autoComplete="address-line1" required />
           </div>
           <div className="co-row co-row-3">
             <input ref={cityRef} className="co-input" placeholder="City" defaultValue="" autoComplete="address-level2" />
             <input ref={stateRef} className="co-input" placeholder="State" defaultValue="" autoComplete="address-level1" />
-            <input ref={zipRef} className="co-input" placeholder="ZIP" defaultValue="" autoComplete="postal-code" />
+            <input ref={zipRef} className="co-input" placeholder="ZIP" defaultValue="" autoComplete="postal-code" inputMode="numeric" required />
+          </div>
+          {/* Honeypot: hidden from people, only bots fill it in */}
+          <div aria-hidden="true" style={{position:'absolute',left:'-10000px',width:'1px',height:'1px',overflow:'hidden'}}>
+            <label>Website<input ref={honeypotRef} type="text" name="website" tabIndex={-1} autoComplete="off" defaultValue="" /></label>
           </div>
 
           <p className="co-section-label">Payment</p>

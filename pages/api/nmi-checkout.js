@@ -4,6 +4,35 @@
 
 import { POLICY_VERSION, policyPlainText } from '../../lib/policyText';
 import { put } from '@vercel/blob';
+import { checkBotId } from 'botid/server';
+
+// ---------------------------------------------------------------------------
+// Fraud protection (added Dec 2026 after fraudulent checkout attempts)
+// 1. Vercel BotID: invisible check that the request comes from a real browser
+//    on our website, not from a script. Bots are refused before we ever talk
+//    to the payment gateway.
+// 2. Honeypot: a hidden form field real customers never see or fill in.
+// 3. Attempt limit: max 3 payment attempts per visitor (IP) and per email in
+//    30 minutes. Card testers try many cards in a row; real customers don't.
+//    (Kept in server memory, so it is a first line only. The Vercel Firewall
+//    rate limit rule on /api/nmi-checkout is the reliable second line.)
+// 4. Billing address and ZIP are required so the bank can run its address
+//    check (AVS) on every card.
+// ---------------------------------------------------------------------------
+const ATTEMPT_WINDOW_MS = 30 * 60 * 1000;
+const MAX_ATTEMPTS = 3;
+const attempts = new Map();
+
+function tooManyAttempts(key) {
+  const now = Date.now();
+  const recent = (attempts.get(key) || []).filter(t => now - t < ATTEMPT_WINDOW_MS);
+  recent.push(now);
+  attempts.set(key, recent);
+  if (attempts.size > 5000) attempts.clear();
+  return recent.length > MAX_ATTEMPTS;
+}
+
+const BLOCKED_MESSAGE = 'We could not process this payment online. Please call us at (209) 330-0033 and we will help you.';
 
 // Writes a durable, private, per-purchase proof-of-agreement record to Vercel
 // Blob storage. This is a second, independent copy of the same record that's
@@ -143,11 +172,42 @@ export default async function handler(req, res) {
     return res.status(405).json({ success: false, message: 'Method not allowed' });
   }
 
+  // 1. Bot check (BotID). Must run before anything else.
+  try {
+    const verification = await checkBotId({ advancedOptions: { headers: req.headers } });
+    if (verification.isBot) {
+      console.warn('Checkout blocked: BotID flagged the request as a bot.');
+      return res.status(403).json({ success: false, message: BLOCKED_MESSAGE });
+    }
+  } catch (err) {
+    // If the bot check itself fails, refuse rather than let an unchecked payment through.
+    console.error('BotID check failed:', err);
+    return res.status(403).json({ success: false, message: BLOCKED_MESSAGE });
+  }
+
   const {
     plan, token, agreed, policyVersion,
     firstName, lastName, email, phone,
     address1, city, state, zip,
+    website, // honeypot, must stay empty
   } = req.body || {};
+
+  // 2. Honeypot: only bots fill this hidden field.
+  if (website) {
+    console.warn('Checkout blocked: honeypot field was filled.');
+    return res.status(403).json({ success: false, message: BLOCKED_MESSAGE });
+  }
+
+  // 3. Attempt limit per IP and per email.
+  const fwd = req.headers['x-forwarded-for'];
+  const ipKey = (Array.isArray(fwd) ? fwd[0] : fwd)?.split(',')[0]?.trim() || req.socket?.remoteAddress || 'unknown';
+  const emailKey = String(email || '').trim().toLowerCase();
+  const ipLimited = tooManyAttempts('ip:' + ipKey);
+  const emailLimited = emailKey ? tooManyAttempts('email:' + emailKey) : false;
+  if (ipLimited || emailLimited) {
+    console.warn(`Checkout blocked: too many attempts (ip ${ipKey}).`);
+    return res.status(429).json({ success: false, message: 'Too many payment attempts. Please wait 30 minutes or call us at (209) 330-0033.' });
+  }
 
   const amount = PLAN_PRICES[plan];
   if (!amount) {
@@ -158,6 +218,13 @@ export default async function handler(req, res) {
   }
   if (!firstName || !lastName || !email) {
     return res.status(400).json({ success: false, message: 'Please fill in your name and email.' });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email))) {
+    return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
+  }
+  // 4. Billing address and ZIP are required for the bank's address check (AVS).
+  if (!address1 || !zip || !/^\d{5}(-\d{4})?$/.test(String(zip).trim())) {
+    return res.status(400).json({ success: false, message: 'Please enter your billing address and a valid 5 digit ZIP code.' });
   }
   if (agreed !== true) {
     return res.status(400).json({ success: false, message: 'You must agree to the Commitment & Cancellation Policy and Medical Disclaimer to continue.' });
